@@ -4,8 +4,10 @@ server.py 在模块级读取 CHII_TTS_* 配置；这里显式注入测试 key �
 鉴权分支，未设置时门面走免鉴权模式。引擎依赖不启动：端点测试用 monkeypatch
 替换 server._client（httpx.AsyncClient）为内存假实现。
 """
+import io
 import os
 import sys
+import wave
 
 import pytest
 
@@ -17,6 +19,18 @@ os.environ.setdefault("CHII_TTS_API_KEY", "test-tts-key")
 import server  # noqa: E402
 
 API_KEY = os.environ["CHII_TTS_API_KEY"]
+
+
+def make_wav(pcm: bytes = b"", rate: int = 32000, channels: int = 1,
+             sampwidth: int = 2) -> bytes:
+    """构造标准 PCM WAV；pcm 为空时得到 data=0 的 44 字节头（引擎流式头同款）."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(sampwidth)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 @pytest.fixture(autouse=True)

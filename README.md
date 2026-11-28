@@ -260,13 +260,18 @@ OpenAI TTS 兼容调用（推荐；在服务器本机验证用 `http://127.0.0.1
 垫片转发到门面，客户端 `baseUrl` 填 `https://<服务器IP>/chobits/v1`，见 docs/deployment.md）。
 `GET /v1/models` 返回固定模型 `chii-tts`，`voice` 当前仅 `chii`，`response_format` 支持
 `wav`/`aac`/`opus`，默认 `wav`（`opus` 映射到引擎的 `media_type=ogg`，而引擎写 ogg 时未指定
-subtype，libsndfile 默认编码为 Vorbis，即拿到的是 Ogg/Vorbis 而非 Opus）。`wav` 为流式输出（边合成边推流，首字延迟低；多句文本
-由门面按句串行合成并合并 PCM 流，规避引擎流式模式多片段并行批推理会截断音频的 bug，
-且上游在产出音频前失败时返回 502 而非 200 空流）；`aac`/`opus` 为合成完成后一次性返回。
-`wav` 流式另有一个 query 开关 `?stream=1`（即 `POST /v1/tts/speech?stream=1`）：改走「整句缓冲后
-逐句 RMS 响度归一」路径，句间响度更一致、音量只增不减（默认路径不做响度归一，音量原样跟随引擎，
+subtype，libsndfile 默认编码为 Vorbis，即拿到的是 Ogg/Vorbis 而非 Opus）。`wav`
+默认整包合成后返回完整 WAV（GPT-SoVITS 多句文本由门面按句串行合成并合并 PCM 流，规避引擎流式模式多片段
+并行批推理会截断音频的 bug；Cosy 默认整句合成后整包回填；RIFF/data 长度按真实 PCM 回填，
+Python wave/libsndfile 等严格解析器可读；上游未产出有效音频时返回 502 而非 200 零帧流；
+代价是首字节等待整段合成完成）；`aac`/`opus` 为合成完成后一次性返回。
+`wav` 另有一个 query 开关 `?stream=1`（即 `POST /v1/tts/speech?stream=1`）：GPT-SoVITS 改走
+「整句缓冲后逐句 RMS 响度归一」的增量流式路径，WAV 头 RIFF/data 为 0xFFFFFFFF 占位（供原生流式播放器
+边下边播），句间响度更一致、音量只增不减（默认路径不做响度归一，音量原样跟随引擎，
 故两条路径听感响度可能不同），代价是每句要等整句合成完才下发；若首块只含 WAV 头且其余句子
-皆空流，该路径返回 200 空 body 而非 502（状态行先于 body 发出，无法追改）：
+皆空流，该路径返回 200 空 body 而非 502（状态行先于 body 发出，无法追改；
+`CHII_TTS_ENGINE_KIND=cosy` 时默认 wav 同样整包回填，`?stream=1` 为原生流式整句直通
+并保留占位头）：
 
 ```bash
 # 默认免鉴权；若门面配置了 CHII_TTS_API_KEY，加 -H "Authorization: Bearer <API_KEY>"

@@ -17,27 +17,33 @@ OpenAI TTS 兼容垫片 (客户端 baseUrl 填 http(s)://<IP>:9880/v1):
     opus 走引擎 media_type=ogg, 即 Ogg/Vorbis 封装而非 Opus 编码);
     speed (0.25~4.0) 映射 speed_factor; 合成语言按 TEXT_LANG 钉死 >
     客户端 language 扩展字段 > 整请求文本判定三级优先级 (见 _text_lang_for),
-    其余采样参数取引擎默认值. wav 为流式输出 (边合成边推流, 首字延迟低);
-    aac/opus 为合成完成后一次性返回. query ?stream=1 时 wav 流式改走"整句缓冲 +
-    逐句 RMS 响度归一"路径 (默认路径不做响度归一, 两者听感响度不同).
+    其余采样参数取引擎默认值. wav 默认整包合成后返回完整 WAV (RIFF/data 回填
+    真实长度, Python wave / libsndfile / AVAudioPlayer 等严格解析器可读; 代价是
+    首字节等待整段合成完成); aac/opus 为合成完成后一次性返回. query ?stream=1 时
+    wav 改走"整句缓冲 + 逐句 RMS 响度归一"的增量流式路径 (WAV 头 RIFF/data=
+    0xFFFFFFFF 占位, 供原生流式播放器边下边播; 默认路径不做响度归一, 两者听感
+    响度不同). ENGINE_KIND=cosy 时默认 wav 同样整包回填真实长度; ?stream=1 为
+    原生流式整句直通, 保留既有 0xFFFFFFFF 占位头契约 (Cosy 引擎自带响度归一).
 
-wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会触发
+wav 路径的门面侧加固 (引擎流式模式多句并行批推理会触发
 "Sizes of tensors must match": 返回 200 但音频截断, 反复触发还会拖垮引擎
 (t2s_model 变 None, 之后所有请求 200 空流)):
   - 按句串行化: 多句文本按日/中标点与换行切句, 逐句串行调引擎流式接口,
-    多条 PCM 流合并成一条 WAV 流 (首句首块含 WAV 头原样下发, 后续句子剥头);
-    流式请求的 batch_size 一律钉 1 (引擎内部还会把单句再切成片段——内部切分
-    含逗号/顿号等, 门面切句管不到——批推理同样触发该 bug; 对单片段文本无影响,
-    本就只有 1 个片段进批);
+    多条 PCM 流合并 (默认路径收集后按真实长度写 WAV 头; ?stream=1 首个有效句
+    换发 0xFFFFFFFF 占位头, 后续句子剥头); 流式请求的 batch_size 一律钉 1
+    (引擎内部还会把单句再切成片段——内部切分含逗号/顿号等, 门面切句管不到——
+    批推理同样触发该 bug; 对单片段文本无影响, 本就只有 1 个片段进批);
   - 上游即败: 合成开始前预读上游首块, 连接失败/非 200/空流时返回 502 JSON,
-    不发 200 空流; 已在流中的失败只能中断连接. 例外: ?stream=1 归一路径整句缓冲
-    后才发数据, 首块只含 WAV 头且其余句子皆空流时一个字节也发不出, 状态行已发出
-    无法追改, 回的是 200 空 body.
+    不发 200 空流; 默认路径整包收集后才发响应, 中途失败同样回 502. 例外:
+    ?stream=1 归一路径整句缓冲后才发数据, 首块只含 WAV 头且其余句子皆空流时
+    一个字节也发不出, 状态行已发出无法追改, 回的是 200 空 body.
 
 健康检查:
   - GET /v1/models      → 轻量存活 (进程级, 固定响应);
   - GET /healthz/deep   → 深度检查: 用极短文本向引擎发一次真实合成
-    (短超时 CHII_TTS_DEEP_PROBE_TIMEOUT, 默认 20s), 能发现"200 空流"变砖;
+    (短超时 CHII_TTS_DEEP_PROBE_TIMEOUT, 默认 20s), 并解析返回的 WAV 头与帧数:
+    只有 44 字节零帧 WAV / data 长度与实际 PCM 不符 / PCM 截断均判 degraded, 能发现
+    "返回 200 但无有效音频"的变砖 (不再只检查响应非空);
     结果缓存 CHII_TTS_DEEP_PROBE_TTL 秒 (默认 30) 避免高频探测烧 GPU, 缓存过期后的
     并发探测走 single-flight 锁 (同时至多一次真实合成, 其余请求回缓存结果);
     响应体带 ref_ready (启动时参考文本可读且非空则为 true) —— 参考文本缺失
@@ -48,7 +54,7 @@ wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会�
 + ref_audio 路径前缀约束（CHII_TTS_REF_AUDIO_PREFIX，默认 /data/；归一化后须
 严格落在前缀内，.. 穿越与符号链接逃逸均拒绝）——不再暴露
 引擎全部参数面。流式透传 (streaming_mode 为真) 的 batch_size 一律钉 1
-（与 OpenAI 垫片 wav 流式同款规避，见上方说明）。引擎的 /control 与 /set_*_weights 不对外暴露.
+（与 OpenAI 垫片 wav 引擎流式请求同款规避，见上方说明）。引擎的 /control 与 /set_*_weights 不对外暴露.
 
 资源防护（TTS 推理昂贵，不设防时单请求长文本即可独占 GPU 数分钟）:
   - 请求体大小硬上限 CHII_TTS_MAX_BODY_BYTES (默认 25MB, /tts POST 与
@@ -59,8 +65,8 @@ wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会�
     /v1/tts/speech 均生效);
   - 全局在途并发上限 CHII_TTS_MAX_INFLIGHT (默认 8)：超上限不立即拒绝，
     排队等待空位，CHII_TTS_QUEUE_TIMEOUT 秒 (默认 30) 内仍拿不到才 429。
-    持有期覆盖真实 GPU 占用：并发控制在端点层执行，流式响应 (wav 流式与
-    /tts 透传) 的信号量持有到推流结束/客户端断开（放中间件层时 call_next
+    持有期覆盖真实 GPU 占用：并发控制在端点层执行，流式响应 (?stream=1 增量
+    wav 与 /tts 透传) 的信号量持有到推流结束/客户端断开（放中间件层时 call_next
     拿到响应头即返回，数分钟的流式合成会落在信号量外）。
 
 引擎批推理：客户端未显式传 batch_size 时注入 CHII_TTS_BATCH_SIZE (默认 5)，
@@ -74,6 +80,7 @@ wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会�
 from __future__ import annotations  # 宿主 Python 3.10+；本 import 惰性化注解求值
 
 import asyncio
+import io
 import json
 import array
 import struct
@@ -82,11 +89,12 @@ import posixpath
 import re
 import sys
 import time
+import wave
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from chii_facade_common import (
     ApiKeyAuth,
@@ -193,8 +201,8 @@ async def _acquire_inflight() -> tuple[_InflightHold | None, JSONResponse | None
 
 def _hold_through_response(response, hold: _InflightHold):
     """按响应类型决定信号量释放时机：非流式响应在端点返回前合成已完成，立即释放；
-    流式响应（wav 流式 / /tts 透传）的合成贯穿整个 body 迭代，包裹迭代器把释放
-    推迟到迭代结束/异常/客户端断开。"""
+    流式响应（?stream=1 增量 wav / /tts 透传）的合成贯穿整个 body 迭代，包裹迭代器
+    把释放推迟到迭代结束/异常/客户端断开。"""
     if not isinstance(response, StreamingResponse):
         hold.release()
         return response
@@ -285,14 +293,15 @@ def _text_lang_for(text: str, client_lang: str = "") -> str:
 SPLIT_METHOD = _getenv("SPLIT_METHOD", "cut1")
 FRAGMENT_INTERVAL = _getenv_float("FRAGMENT_INTERVAL", 0.05)
 # 引擎类型：gpt-sovits（默认）/ cosy（CosyVoice3）。cosy 原生 token 级流式，
-# 无 GPT-SoVITS 流式截断 bug——wav 流式整句直通，跳过按句串行合并
+# 无 GPT-SoVITS 流式截断 bug——?stream=1 时 wav 整句直通、跳过按句串行合并；
+# 默认 wav 同样整包收集后回填真实长度
 ENGINE_KIND = _getenv("ENGINE_KIND", "gpt-sovits")
 _ENGINE_KINDS = ("gpt-sovits", "cosy")
 if ENGINE_KIND not in _ENGINE_KINDS:
     sys.exit(f"[错误] CHII_TTS_ENGINE_KIND={ENGINE_KIND} 非法（typo/带空格均不接受），"
              f"可用: {list(_ENGINE_KINDS)}，拒绝启动")
 
-# --- wav 流式按句串行化 ---------------------------------------------------
+# --- wav 按句串行化（引擎流式请求） ---------------------------------------
 # 引擎流式 (streaming_mode=2) 模式下, 多句文本触发内部并行批推理的
 # "Sizes of tensors must match" 错误: 返回 200 但音频被截断, 反复触发还会拖垮
 # 引擎 (t2s_model 变 None, 之后所有请求 200 空流). 门面侧规避: 按句切分后
@@ -363,20 +372,29 @@ def _parse_wav_fmt(head: bytes):
         return None
     try:
         channels, rate = struct.unpack_from("<HI", head, idx + 10)
-        return rate, channels
     except struct.error:
         return None
+    return (rate, channels) if rate > 0 and channels > 0 else None
+
+
+def _wav_header(rate: int, channels: int, sampwidth: int = 2,
+                data_len: int | None = None) -> bytes:
+    """WAV 头. data_len 为 None 时 RIFF/data 长度置 0xFFFFFFFF（indefinite
+    约定，供流式客户端取 fmt，严格按头解析整包长度的客户端不应收到本模式）；
+    传入实际 PCM 字节数时回填真实长度，Python wave/libsndfile 可按头读到真实帧数."""
+    byte_rate = rate * channels * sampwidth
+    block_align = channels * sampwidth
+    riff_size = 0xFFFFFFFF if data_len is None else 36 + data_len
+    data_size = 0xFFFFFFFF if data_len is None else data_len
+    return (b"RIFF" + struct.pack("<I", riff_size) + b"WAVE"
+            + b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate,
+                                    byte_rate, block_align, sampwidth * 8)
+            + b"data" + struct.pack("<I", data_size))
 
 
 def _stream_wav_header(rate: int, channels: int, sampwidth: int = 2) -> bytes:
-    """流式 WAV 头: RIFF/data 长度置 0xFFFFFFFF（indefinite 约定），
-    供流式客户端取 fmt；严格按头解析整包长度的客户端不应收到本模式."""
-    byte_rate = rate * channels * sampwidth
-    block_align = channels * sampwidth
-    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE"
-            + b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate,
-                                    byte_rate, block_align, sampwidth * 8)
-            + b"data" + struct.pack("<I", 0xFFFFFFFF))
+    """流式 WAV 头（RIFF/data = 0xFFFFFFFF），只用于 ?stream=1 增量路径."""
+    return _wav_header(rate, channels, sampwidth)
 
 
 def _gain_pcm(pcm: bytes, target_rms: int = 5200, peak_cap: int = 31000, max_gain: float = 8.0) -> bytes:
@@ -425,17 +443,17 @@ def _gain_pcm(pcm: bytes, target_rms: int = 5200, peak_cap: int = 31000, max_gai
 
 
 async def _merged_wav_stream_normalized(first_state, sentences: list, payload: dict):
-    """流式归一模式 (?stream=1): 与 _merged_wav_stream 相同的逐句串行合并,
-    但每句整句缓冲后按 RMS 响度归一再下发 (_gain_pcm), 首个有效句剥掉引擎占位头、
-    换发自带 fmt 的流式头 (RIFF/data = 0xFFFFFFFF)。句间仍保持流式——前句播放时
-    后句在合成, 长回复首声延迟从整包合成完成降到首句合成完成 (~1-2s).
-    归一以句为单位: 句间响度一致性优于整包单次归一, 代价是句内逐块延迟
-    让位于整句缓冲 (单句 1-4s, 可接受).
-    与默认路径的差别: 只有本路径调 _gain_pcm 做响度归一, 不带 ?stream=1 的
-    wav 流式 (_merged_wav_stream) 原样透传引擎音量, 两者听感响度不同.
+    """流式归一模式 (?stream=1): 与默认路径 (_collect_merged_wav_pcm) 相同的
+    逐句串行合并, 但每句整句缓冲后按 RMS 响度归一再下发 (_gain_pcm), 首个有效句
+    剥掉引擎占位头、换发自带 fmt 的流式头 (RIFF/data = 0xFFFFFFFF)。句间仍保持
+    流式——前句播放时后句在合成, 长回复首声延迟从整包合成完成降到首句合成完成
+    (~1-2s). 归一以句为单位: 句间响度一致性优于整包单次归一, 代价是句内逐块
+    延迟让位于整句缓冲 (单句 1-4s, 可接受).
+    与默认路径的差别: 只有本路径调 _gain_pcm 做响度归一且增量下发; 默认路径
+    不做响度归一、整包返回并回填真实 RIFF/data 长度, 两者听感响度不同.
     产出为空的边界: 首块只含 WAV 头、其后无数据且其余句子皆空流时, 本生成器一字节不
     产出, 而状态行在 body 迭代前已发出、无法追改成 502, 客户端收到 200 空 body
-    (默认路径此时至少会把这含头的第一个字节块原样下发)."""
+    (默认路径整包收集后回 502)."""
     header_sent = False
     for i, sentence in enumerate(sentences):
         try:
@@ -446,11 +464,7 @@ async def _merged_wav_stream_normalized(first_state, sentences: list, payload: d
         except _EngineEmptyStream:
             continue
         try:
-            while len(head) < _WAV_HEADER_SCAN and b"data" not in head:
-                try:
-                    head += await it.__anext__()
-                except StopAsyncIteration:
-                    break
+            head = await _read_stream_head(head, it)
             buf = bytearray(_strip_wav_header(head))
             async for chunk in it:
                 buf += chunk
@@ -466,42 +480,81 @@ async def _merged_wav_stream_normalized(first_state, sentences: list, payload: d
             await upstream.aclose()
 
 
-async def _merged_wav_stream(first_state, sentences: list[str], payload: dict):
-    """首句流 (含 WAV 头的首块已预读) 原样下发; 后续句子逐句串行合成,
-    剥掉各自 WAV 头后追加 raw PCM. 某句被引擎切成空 (退化句漏网) 时跳过该句;
-    流中 (客户端已收到数据) 的其余上游失败只能让异常向上抛、中断连接."""
-    upstream, it, first = first_state
+async def _read_stream_head(head: bytes, it) -> bytes:
+    """首块可能不足一个完整 WAV 头: 累积到 data 块头 (data 标记 + 4 字节长度)
+    完整, 或足够判定回退. 只等到 data 标记会在块边界切在标记与长度字段之间时,
+    余下的长度字段被当 PCM 拼进音频 (每句多 4 字节)."""
+    while len(head) < _WAV_HEADER_SCAN:
+        idx = head.find(b"data")
+        if idx >= 0 and len(head) >= idx + 8:
+            break
+        try:
+            head += await it.__anext__()
+        except StopAsyncIteration:
+            break
+        except httpx.HTTPError as exc:
+            raise _EngineFailure(
+                502, f"[tts] engine stream failed: {exc.__class__.__name__}: {exc}")
+    return head
+
+
+async def _append_pcm(pcm: bytearray, it) -> None:
+    """收流; 默认路径整包收集后才发响应, 中途上游失败仍可回 502 而非 500."""
     try:
-        yield first
         async for chunk in it:
-            yield chunk
+            pcm += chunk
+    except httpx.HTTPError as exc:
+        raise _EngineFailure(
+            502, f"[tts] engine stream failed: {exc.__class__.__name__}: {exc}")
+
+
+async def _collect_stream_pcm(first_state):
+    """收集一条引擎流: 剥掉 WAV 头, 返回 (fmt, pcm bytearray); 上游异常转 502."""
+    upstream, it, head = first_state
+    try:
+        head = await _read_stream_head(head, it)
+        fmt = _parse_wav_fmt(head)
+        pcm = bytearray(_strip_wav_header(head))
+        await _append_pcm(pcm, it)
     finally:
         await upstream.aclose()
+    return fmt, pcm
+
+
+def _finalize_wav_pcm(fmt, pcm: bytearray):
+    """按 fmt 对齐 PCM 并回真实长度头所需的 (rate, channels, bytes); 无 PCM 抛 502."""
+    rate, channels = fmt or (32000, 1)
+    block_align = channels * 2  # 引擎流式 PCM 固定 16-bit 单声道/多声道
+    if len(pcm) % block_align:
+        del pcm[len(pcm) - len(pcm) % block_align:]
+    if not pcm:
+        raise _EngineEmptyStream(502, "[tts] engine returned wav without pcm frames")
+    return rate, channels, bytes(pcm)
+
+
+async def _collect_merged_wav_pcm(first_state, sentences: list[str], payload: dict):
+    """默认 wav 路径: 逐句串行合成并收集 PCM, 返回 (rate, channels, pcm).
+
+    首句流已预读; 每句剥掉引擎 WAV 头 (引擎流式头 data=0, 只作分界标记),
+    某句被引擎切成空时跳过该句. 整包无 PCM 时抛 _EngineEmptyStream, 由端点
+    回 502 而不是 200 零帧 WAV. 收集完成后由调用方按真实长度写 WAV 头."""
+    fmt, pcm = await _collect_stream_pcm(first_state)
     for sentence in sentences[1:]:
         try:
-            upstream, it, head = await _engine_stream_first(dict(payload, text=sentence))
+            first_state = await _engine_stream_first(dict(payload, text=sentence))
         except _EngineEmptyStream:
             continue  # 该句无可合成内容, 跳过不影响其余句子的音频
-        try:
-            # 首块可能不足一个完整头, 累积到能定位 data 标记或足够判定回退
-            while len(head) < _WAV_HEADER_SCAN and b"data" not in head:
-                try:
-                    head += await it.__anext__()
-                except StopAsyncIteration:
-                    break
-            pcm = _strip_wav_header(head)
-            if pcm:
-                yield pcm
-            async for chunk in it:
-                yield chunk
-        finally:
-            await upstream.aclose()
+        sfmt, spcm = await _collect_stream_pcm(first_state)
+        fmt = fmt or sfmt
+        pcm += spcm
+    return _finalize_wav_pcm(fmt, pcm)
 
 
 # --- 深度健康检查 -----------------------------------------------------------
 # /v1/models 是进程级轻量存活; /healthz/deep 用极短文本向引擎发一次真实合成,
-# 能发现"返回 200 空流"这类变砖状态. 结果缓存 DEEP_PROBE_TTL 秒,
-# 避免监控高频刷接口烧 GPU. 鉴权语义与其余端点一致 (middleware 全局校验: 未配置 key 则开放).
+# 并解析返回 WAV 的头与帧数——只看响应非空会让 44 字节零帧头 (data=0) 蒙混过关.
+# 结果缓存 DEEP_PROBE_TTL 秒, 避免监控高频刷接口烧 GPU.
+# 鉴权语义与其余端点一致 (middleware 全局校验: 未配置 key 则开放).
 DEEP_PROBE_TTL = _getenv_float("DEEP_PROBE_TTL", 30.0)
 DEEP_PROBE_TIMEOUT = _getenv_float("DEEP_PROBE_TIMEOUT", 20.0)
 _deep_probe: dict = {"at": 0.0, "status": "degraded", "engine": "not probed yet"}
@@ -512,6 +565,26 @@ _deep_probe: dict = {"at": 0.0, "status": "degraded", "engine": "not probed yet"
 # 校验 TTL（对齐 ASR 门面 healthz_deep）——防未来重构在两步之间插入 await 后，
 # 缓存过期瞬间的并发监控请求在锁内串行各探一次，退化为 N 次 GPU 合成
 _deep_probe_lock: asyncio.Lock | None = None
+
+
+def _wav_pcm_problem(data: bytes) -> str | None:
+    """校验 WAV 头与 PCM 帧是否一致; 有效返回 None, 否则返回简短原因.
+
+    只检查响应非空会让"44 字节头 + data=0"这类零帧响应判为健康; 这里按头取
+    帧数并读实际 PCM, 头声称的长度多于实际字节数 (流式 0xFFFFFFFF 占位头)
+    或 PCM 被截断均判 degraded."""
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            frames = w.getnframes()
+            if frames <= 0:
+                return "wav has 0 frames"
+            frame_size = w.getnchannels() * w.getsampwidth()
+            pcm = w.readframes(frames)
+            if len(pcm) != frames * frame_size:
+                return "wav data shorter than header"
+    except (wave.Error, EOFError, ValueError, struct.error, ZeroDivisionError) as exc:
+        return f"invalid wav: {exc.__class__.__name__}"
+    return None
 
 
 async def _probe_engine() -> dict:
@@ -534,6 +607,9 @@ async def _probe_engine() -> dict:
         return {"status": "degraded", "engine": f"http_{resp.status_code}"}
     if not resp.content:
         return {"status": "degraded", "engine": "empty response"}
+    problem = _wav_pcm_problem(resp.content)
+    if problem:
+        return {"status": "degraded", "engine": problem}
     return {"status": "ok", "engine": "ok"}
 
 
@@ -675,7 +751,8 @@ async def openai_audio_speech(request: Request):
 
     v = VOICES[voice]
     # 引擎 /tts 全部字段有默认值, 只需传覆盖项 (见上游 TTS_Request);
-    # wav 走流式 (streaming_mode=2: 首块 WAV 头 + 后续 raw PCM, 首字延迟低);
+    # wav 走引擎流式 (streaming_mode=2: 首块 WAV 头 + 后续 raw PCM)——默认路径
+    # 收集后回填真实长度, ?stream=1 保持增量下发;
     # aac/opus 逐块编码会拼出损坏帧, 保持非流式一次性返回 (此时批推理生效)
     payload = {
         "text": text,
@@ -723,19 +800,31 @@ async def openai_audio_speech(request: Request):
             headers = {}
             if ct := first_state[0].headers.get("content-type"):
                 headers["content-type"] = ct
+            if request.query_params.get("stream") == "1":
+                async def _direct_stream():
+                    upstream, it, first = first_state
+                    try:
+                        yield first
+                        async for chunk in it:
+                            yield chunk
+                    finally:
+                        await upstream.aclose()
 
-            async def _direct_stream():
-                upstream, it, first = first_state
-                try:
-                    yield first
-                    async for chunk in it:
-                        yield chunk
-                finally:
-                    await upstream.aclose()
-
-            return _hold_through_response(StreamingResponse(
-                _direct_stream(), status_code=200, headers=headers), hold)
-        # wav 流式: 多句按句串行化合并 (规避引擎多片段并行批推理 bug, 见上方说明);
+                return _hold_through_response(StreamingResponse(
+                    _direct_stream(), status_code=200, headers=headers), hold)
+            # Cosy 默认路径同样整包收集后写真实长度头（引擎流式头占位只作分界）；
+            # ?stream=1 才保留原生流式占位头
+            try:
+                fmt, pcm = await _collect_stream_pcm(first_state)
+                rate, channels, pcm = _finalize_wav_pcm(fmt, pcm)
+            except _EngineFailure as exc:
+                print(str(exc), file=sys.stderr)
+                return _hold_through_response(
+                    JSONResponse(status_code=exc.status, content={"message": "tts engine error"}), hold)
+            body = _wav_header(rate, channels, data_len=len(pcm)) + pcm
+            return _hold_through_response(Response(
+                content=body, status_code=200, headers=headers, media_type="audio/wav"), hold)
+        # wav: 多句按句串行化合并 (规避引擎多片段并行批推理 bug, 见上方说明);
         # 切不出多句时整句直发, 请求文本与现状一致
         sentences = _split_sentences(text)
         if len(sentences) <= 1:
@@ -754,12 +843,25 @@ async def openai_audio_speech(request: Request):
         headers = {}
         if ct := first_state[0].headers.get("content-type"):
             headers["content-type"] = ct
-        merged = (_merged_wav_stream_normalized(first_state, sentences, payload)
-                  if request.query_params.get("stream") == "1"
-                  else _merged_wav_stream(first_state, sentences, payload))
-        return _hold_through_response(StreamingResponse(
-            merged, status_code=200, headers=headers), hold)
-    except Exception:
+        if request.query_params.get("stream") == "1":
+            merged = _merged_wav_stream_normalized(first_state, sentences, payload)
+            return _hold_through_response(StreamingResponse(
+                merged, status_code=200, headers=headers), hold)
+        # 默认路径整包收集后按真实长度写 WAV 头: 引擎流式头 data=0 只作分界,
+        # 原样透传会让 Python wave/libsndfile 读到 0 帧; 收齐全部 PCM 才能回填长度
+        try:
+            rate, channels, pcm = await _collect_merged_wav_pcm(
+                first_state, sentences, payload)
+        except _EngineFailure as exc:
+            print(str(exc), file=sys.stderr)
+            return _hold_through_response(
+                JSONResponse(status_code=exc.status, content={"message": "tts engine error"}), hold)
+        body = _wav_header(rate, channels, data_len=len(pcm)) + pcm
+        return _hold_through_response(Response(
+            content=body, status_code=200, headers=headers, media_type="audio/wav"), hold)
+    except (Exception, asyncio.CancelledError):
+        # CancelledError 属 BaseException：默认 wav 整包收集在端点内完成，
+        # 任务被取消时同样要释放信号量（否则在途名额永久少一个）
         hold.release()
         raise
 
@@ -873,7 +975,7 @@ def _sanitize_tts_params(items):
     # "Sizes of tensors must match"——返回 200 但音频截断，反复触发还会拖垮引擎
     # （之后所有请求 200 空流，见模块 docstring）；引擎内部还会把单句再切成片段，
     # 客户端侧切句管不到。故流式请求的 batch_size 一律钉 1（覆盖显式传值并记日志），
-    # 与 OpenAI 垫片 wav 流式路径同款规避；对单片段文本无影响
+    # 与 OpenAI 垫片 wav 引擎流式请求同款规避；对单片段文本无影响
     if _is_streaming(payload.get("streaming_mode")) and payload["batch_size"] != 1:
         print(f"[tts] streaming_mode 开启，batch_size 由 {payload['batch_size']!r} 强制钉为 1",
               file=sys.stderr)
