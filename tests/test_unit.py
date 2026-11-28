@@ -305,6 +305,18 @@ def test_bind_non_loopback_without_tls_refuses_startup():
     assert b"CHII_TTS_SSL_CERTFILE" in proc.stderr
 
 
+# --- 鉴权默认关闭：未配置 CHII_TTS_API_KEY 时不再拒绝启动 ------------------------
+
+def test_no_api_key_imports_without_auth():
+    # 默认免鉴权：不设 key 模块仍可导入；启用 key 后的端点校验见 test_endpoints.py
+    env = dict(os.environ)
+    env.pop("CHII_TTS_API_KEY", None)
+    tools_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+    proc = subprocess.run([sys.executable, "-c", "import server"],
+                          cwd=tools_dir, env=env, capture_output=True, timeout=120)
+    assert proc.returncode == 0
+
+
 # --- 启动校验：非法 ENGINE_KIND / TEXT_LANG 拒绝启动（与 BIND/TLS 守卫同款） --------
 
 def _import_server_in_subprocess(env_overrides):

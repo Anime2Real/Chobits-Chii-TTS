@@ -1,7 +1,7 @@
 """pytest 公共夹具：导入 tools/server.py 前注入测试用环境变量。
 
-server.py 在模块级读取 CHII_TTS_* 配置（未设置 CHII_TTS_API_KEY 会 sys.exit），
-故环境变量必须在 import 之前就绪。引擎依赖不启动：端点测试用 monkeypatch
+server.py 在模块级读取 CHII_TTS_* 配置；这里显式注入测试 key 以覆盖
+鉴权分支，未设置时门面走免鉴权模式。引擎依赖不启动：端点测试用 monkeypatch
 替换 server._client（httpx.AsyncClient）为内存假实现。
 """
 import os

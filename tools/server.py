@@ -1,15 +1,15 @@
-"""小叽 TTS HTTP 门面: 鉴权 + 限流 + OpenAI 垫片, 反向代理 Docker 容器内的 GPT-SoVITS 引擎.
+"""小叽 TTS HTTP 门面: 限流 + OpenAI 垫片, 反向代理 Docker 容器内的 GPT-SoVITS 引擎.
 
 架构 (与家族 ASR 服务一致): 推理引擎 (上游 api_v2, 无鉴权) 跑在 Docker 容器里,
 只发布到宿主机 127.0.0.1 (见 docs/deployment.md); 本门面是唯一对外入口:
-  - API Key: 环境变量 CHII_TTS_API_KEY (必填, 未设置则拒绝启动).
-    客户端通过 `Authorization: Bearer <key>` 提供 (query 传 key 会进访问日志, 不支持).
+  - 鉴权: 默认开放; 需要收紧时设置 CHII_TTS_API_KEY, 客户端通过
+    `Authorization: Bearer <key>` 提供 (query 传 key 会进访问日志, 不支持).
   - 限流: /tts 与 /v1/tts/speech 每 IP 每分钟最多 CHII_TTS_RATE_LIMIT 次 (默认 60, 设 0 关闭).
   - TLS: 同时设置 CHII_TTS_SSL_CERTFILE / CHII_TTS_SSL_KEYFILE 时以 HTTPS 启动.
   - 引擎地址: CHII_TTS_ENGINE_URL (默认 http://127.0.0.1:9882).
 
 OpenAI TTS 兼容垫片 (客户端 baseUrl 填 http(s)://<IP>:9880/v1):
-  - GET  /healthz          → 200 (免鉴权浅探活，与 ASR 门面对齐；深探测 /healthz/deep 仍需 key)
+  - GET  /healthz          → 200 (浅探活)
   - GET  /v1/models        → 固定返回 chii-tts
   - POST /v1/tts/speech  → OpenAI TTS 协议: {"model", "input", "voice", "response_format"?, "speed"?}
     voice 映射引擎侧参考音频 (当前仅 "chii");
@@ -42,7 +42,7 @@ wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会�
     并发探测走 single-flight 锁 (同时至多一次真实合成, 其余请求回缓存结果);
     响应体带 ref_ready (启动时参考文本可读且非空则为 true) —— 参考文本缺失
     时 OpenAI 垫片静默退化为零样本提示, 引擎仍健康, 状态码不变, 靠该字段
-    与启动 WARN 日志暴露降质; 与其余端点一样须带 API key.
+    与启动 WARN 日志暴露降质; 与其他端点共用同一鉴权开关（默认开放，设置 key 则校验）。
 
 原生 /tts (GET/POST) 透传到引擎 (GET query / POST JSON)，但经参数白名单 + 数值钳制
 + ref_audio 路径前缀约束（CHII_TTS_REF_AUDIO_PREFIX，默认 /data/；归一化后须
@@ -54,7 +54,7 @@ wav 流式路径的门面侧加固 (引擎流式模式多句并行批推理会�
   - 请求体大小硬上限 CHII_TTS_MAX_BODY_BYTES (默认 25MB, /tts POST 与
     /v1/tts/speech 均生效): Content-Length 超限直接 413, 无 Content-Length
     (chunked) 时按 request.stream() 累计兜底 —— uvicorn/Caddy 均无默认 cap,
-    不设防时持 key 即可发超大 JSON 吃内存;
+    不设防时一次超大 JSON 即可吃内存;
   - 合成文本长度硬上限 CHII_TTS_MAX_TEXT_CHARS (默认 2000 字符, /tts 与
     /v1/tts/speech 均生效);
   - 全局在途并发上限 CHII_TTS_MAX_INFLIGHT (默认 8)：超上限不立即拒绝，
@@ -108,17 +108,13 @@ _getenv_int = _env.get_int
 _getenv_float = _env.get_float
 
 
-API_KEY = _getenv("API_KEY")
-if not API_KEY:
-    sys.exit("[错误] 未设置 CHII_TTS_API_KEY 环境变量, 拒绝以无鉴权方式启动")
-
-_auth = ApiKeyAuth(API_KEY)
-_key_ok = _auth.key_ok
+API_KEY = _getenv("API_KEY", "")
+_auth = ApiKeyAuth(API_KEY) if API_KEY else None
 
 RATE_LIMIT = _getenv_int("RATE_LIMIT", 60)
 # 请求体大小硬上限（字节）：POST /tts 与 /v1/tts/speech 的 JSON 体上限，
 # 与 ASR 批量上传上限同量级（25MB）。uvicorn/Caddy 均无默认 cap，
-# 持 key 即可发超大 JSON 吃内存；chunked 可不带 Content-Length，故再按累计兜底
+# 一次超大 JSON 即可吃内存；chunked 可不带 Content-Length，故再按累计兜底
 MAX_BODY_BYTES = _getenv_int("MAX_BODY_BYTES", 25 * 1024 * 1024)
 # 资源防护：文本长度硬上限 + 全局在途并发上限（TTS 推理昂贵，单请求长文本
 # 经切分后可独占 GPU 数分钟，请求数限流管不了单请求成本）
@@ -505,7 +501,7 @@ async def _merged_wav_stream(first_state, sentences: list[str], payload: dict):
 # --- 深度健康检查 -----------------------------------------------------------
 # /v1/models 是进程级轻量存活; /healthz/deep 用极短文本向引擎发一次真实合成,
 # 能发现"返回 200 空流"这类变砖状态. 结果缓存 DEEP_PROBE_TTL 秒,
-# 避免监控高频刷接口烧 GPU. 鉴权语义与其余端点一致 (middleware 全局校验 key).
+# 避免监控高频刷接口烧 GPU. 鉴权语义与其余端点一致 (middleware 全局校验: 未配置 key 则开放).
 DEEP_PROBE_TTL = _getenv_float("DEEP_PROBE_TTL", 30.0)
 DEEP_PROBE_TIMEOUT = _getenv_float("DEEP_PROBE_TIMEOUT", 20.0)
 _deep_probe: dict = {"at": 0.0, "status": "degraded", "engine": "not probed yet"}
@@ -942,12 +938,12 @@ def _extract_key(request) -> str:
 
 @APP.middleware("http")
 async def auth_and_rate_limit(request, call_next):
-    # 免鉴权浅探活：/healthz 直接放行（/healthz/deep 仍需 key——真实合成探测有 GPU 成本）
+    # 浅探活直接放行（不触引擎，不暴露指纹）
     if request.url.path == "/healthz":
         return await call_next(request)
 
     limited_path = request.url.path in ("/tts", "/v1/tts/speech")
-    # 限流前置：鉴权失败也计桶（在线爆破有成本）；空桶即删键防海量 IP 驻留；
+    # 限流前置：空桶即删键防海量 IP 驻留；
     # 单调时钟（系统时钟回拨不会把窗口拉长）
     if RATE_LIMIT > 0 and limited_path:
         ip = _client_ip(request.client.host if request.client else "unknown", request.headers)
@@ -955,15 +951,17 @@ async def auth_and_rate_limit(request, call_next):
         if not _rate_limiter.allow(ip):
             return JSONResponse(status_code=429, content={"message": "rate limit exceeded"})
 
-    if not _key_ok(_extract_key(request)):
+    # 未配置 CHII_TTS_API_KEY 时门面不鉴权；设置后按 Bearer key 收紧
+    if _auth is not None and not _auth.key_ok(_extract_key(request)):
         return JSONResponse(status_code=401, content={"message": "invalid or missing api key"})
 
     if limited_path:
-        # 审计日志（journald 自带时间戳）：key 哈希 + 客户端 IP + 请求体长度，
+        # 审计日志（journald 自带时间戳）：key 哈希（未鉴权记 -）+ 客户端 IP + 请求体长度，
         # 不记明文内容；声音克隆滥用可事后追溯。
         # 在途并发上限不在此层执行（call_next 拿到响应头即返回，流式合成会落在
         # 信号量外），已下沉到端点层，见 _acquire_inflight / _hold_through_response
-        print(f"[audit] {request.url.path} key={_auth.key_digest(_extract_key(request))}"
+        digest = _auth.key_digest(_extract_key(request)) if _auth else "-"
+        print(f"[audit] {request.url.path} key={digest}"
               f" ip={_client_ip(request.client.host if request.client else 'unknown', request.headers)}"
               f" len={request.headers.get('content-length', '?')}", file=sys.stderr)
     return await call_next(request)
@@ -973,7 +971,8 @@ BIND = _getenv("BIND", "127.0.0.1")  # 默认只绑本机（生产由 Caddy 反�
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 if BIND not in _LOOPBACK and not SSL_CERTFILE:
     sys.exit(f"[错误] BIND={BIND} 为非回环地址但未配置 TLS（CHII_TTS_SSL_CERTFILE/KEYFILE），"
-             "明文 HTTP 会泄露 API Key，拒绝启动；请配置 TLS 证书，或改绑 127.0.0.1 由 Caddy 反代终结 TLS")
+             "明文 HTTP 会泄露鉴权 key 与音频内容，拒绝启动；请配置 TLS 证书，"
+             "或改绑 127.0.0.1 由 Caddy 反代终结 TLS")
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9880

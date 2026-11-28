@@ -107,11 +107,11 @@ Chobits-Chii-TTS/
 ├── tools/                  # 工具脚本
 │   ├── clean_dataset.py       # 数据集清洗 (修复 Whisper 误转写, 剔除脏条目)
 │   ├── setup_env.sh           # 环境一键搭建 (Miniconda + install.sh + 版本修复, 幂等)
-│   ├── server.py              # TTS HTTP 门面 (API Key 鉴权 + 限流 + OpenAI 垫片, 代理容器内引擎)
+│   ├── server.py              # TTS HTTP 门面 (可选鉴权 + 限流 + OpenAI 垫片, 代理容器内引擎)
 │   └── start_tts_api.sh       # 启动门面 (可直接运行或供 systemd 调用)
 ├── training/               # 训练流水线
 │   └── train_chii.py          # 预处理 + SoVITS/GPT 微调一键驱动 (幂等, 可续跑)
-├── tests/                  # pytest 测试套件 (鉴权/限流/端点行为, 引擎全 mock)
+├── tests/                  # pytest 测试套件 (可选鉴权/限流/端点行为, 引擎全 mock)
 ├── examples/               # 示例
 │   ├── ref_text.txt           # 参考音频文本 (ep07_00783.96s)
 │   └── target_text.txt        # 推理示例文本
@@ -231,7 +231,7 @@ pyopenjtalk 加载新版 libstdc++（Ubuntu 20.04 系统库缺 `GLIBCXX_3.4.29`�
 推理只需要[模型文件](#-模型文件)中的权重，无需训练数据。部署采用与家族其他服务一致的引擎/门面分离架构：
 
 - **引擎**（Docker 容器）：上游 GPT-SoVITS `api_v2`，加载 chii 权重做合成，无鉴权，只发布到 `127.0.0.1:9882`
-- **门面**（宿主机 `tools/server.py`）：唯一对外入口，API Key 鉴权 + 每 IP 限流 + OpenAI TTS 垫片 + 可选 TLS，默认绑 `127.0.0.1:9880`（生产由 Caddy 反代终结 TLS，见 docs/deployment.md）
+- **门面**（宿主机 `tools/server.py`）：唯一对外入口，可选鉴权（默认开放）+ 每 IP 限流 + OpenAI TTS 垫片 + 可选 TLS，默认绑 `127.0.0.1:9880`（生产由 Caddy 反代终结 TLS，见 docs/deployment.md）
 
 ```bash
 # 1. 构建引擎镜像 (国内网络建议加镜像 build-arg, 见 docs/deployment.md)
@@ -247,7 +247,7 @@ docker run -d --name chobits-chii-tts-engine \
   chobits-chii-tts-engine
 
 # 3. 启动门面 (默认绑 127.0.0.1:9880; 首次运行自动建 .venv)
-export CHII_TTS_API_KEY=<随机密钥>   # 必填, 未设置会拒绝启动
+# 默认免鉴权；需要收紧时再 export CHII_TTS_API_KEY=<随机密钥>
 bash tools/start_tts_api.sh 9880
 ```
 
@@ -269,8 +269,8 @@ subtype，libsndfile 默认编码为 Vorbis，即拿到的是 Ogg/Vorbis 而非 
 皆空流，该路径返回 200 空 body 而非 502（状态行先于 body 发出，无法追改）：
 
 ```bash
+# 默认免鉴权；若门面配置了 CHII_TTS_API_KEY，加 -H "Authorization: Bearer <API_KEY>"
 curl -X POST http://127.0.0.1:9880/v1/tts/speech \
-  -H "Authorization: Bearer <API_KEY>" \
   -H 'Content-Type: application/json' \
   -d '{"model": "chii-tts", "input": "ちぃ、秀樹のこと、大好き。", "voice": "chii"}' \
   -o out.wav
@@ -278,11 +278,10 @@ curl -X POST http://127.0.0.1:9880/v1/tts/speech \
 
 原生 `/tts` 调用示例（GET query / POST JSON 经参数白名单透传到引擎；`ref_audio_path` 为**引擎容器内**路径，
 默认数据卷挂载下即 `/data/models/...`，且必须在 `CHII_TTS_REF_AUDIO_PREFIX` 前缀内；
-密钥只走 `Authorization: Bearer`，`?api_key=` 已弃用——query string 会进访问日志）：
+门面配置了 key 时只走 `Authorization: Bearer`，`?api_key=` 已弃用——query string 会进访问日志）：
 
 ```bash
 curl -G http://127.0.0.1:9880/tts \
-  -H "Authorization: Bearer <API_KEY>" \
   --data-urlencode "text=ちぃ、秀樹のこと、大好き。" \
   --data-urlencode "text_lang=ja" \
   --data-urlencode "ref_audio_path=/data/models/ref_audio.wav" \
@@ -309,7 +308,7 @@ curl -G http://127.0.0.1:9880/tts \
 健康检查：`GET /healthz` 为免鉴权浅探活（进程级，不触引擎、不暴露指纹）；`GET /healthz/deep` 为深度检查——用极短文本向引擎
 发一次真实合成（能发现引擎"返回 200 空流"的变砖状态），引擎健康返回 200 `{"status":"ok",...}`，
 异常返回 503 `{"status":"degraded",...}`；结果按 `CHII_TTS_DEEP_PROBE_TTL` 缓存避免高频探测烧 GPU。
-`/healthz/deep` 与其他端点一样须带 API key。响应体另带 `ref_ready` 字段：启动时参考文本
+`/healthz/deep` 与其他端点一样：门面配置了 API key 才须带，默认匿名即可。响应体另带 `ref_ready` 字段：启动时参考文本
 （`CHII_TTS_REF_TEXT_FILE`）可读且非空为 `true`；为 `false` 时 OpenAI 垫片退化为零样本提示、
 合成质量降质但引擎仍健康（状态码不变，启动时门面已打 WARN 日志），运维应据此告警。
 
