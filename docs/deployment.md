@@ -81,13 +81,17 @@ bash tools/start_tts_api.sh 9880     # 首次运行自动在仓库根目录建 .
 | `CHII_TTS_RATE_LIMIT` | `60` | `/tts` 与 `/v1/tts/speech` 每 IP 每分钟限流，0 关闭 |
 | `CHII_TTS_MAX_BODY_BYTES` | `26214400` (25MB) | `/tts` POST 与 `/v1/tts/speech` 请求体大小上限，超限 413（Content-Length 预检 + 无长度时按流累计兜底）；uvicorn/Caddy 无默认 cap |
 | `CHII_TTS_MAX_TEXT_CHARS` | `2000` | 合成文本长度硬上限（两路径均生效），防长文本独占 GPU |
-| `CHII_TTS_MAX_INFLIGHT` | `8` | 全局在途并发上限（保护 GPU）：超上限排队等待空位，`CHII_TTS_QUEUE_TIMEOUT` 秒内仍拿不到才 429；流式请求（wav 流式与 `/tts` 透传）的信号量持有到推流结束/客户端断开 |
+| `CHII_TTS_MAX_INFLIGHT` | `8` | 全局在途并发上限（保护 GPU）：超上限排队等待空位，`CHII_TTS_QUEUE_TIMEOUT` 秒内仍拿不到才 429；流式请求（`?stream=1` 增量 wav 与 `/tts` 透传）的信号量持有到推流结束/客户端断开 |
 | `CHII_TTS_QUEUE_TIMEOUT` | `30` | 在途满员后排队等待空位的超时秒数，超时返回 429 |
 | `CHII_TTS_BATCH_SIZE` | `5` | 引擎批推理 batch_size 默认值（客户端未显式传时注入，仅非流式路径生效；流式一律钉 1） |
 | `CHII_TTS_BIND` | `127.0.0.1` | 门面监听地址（生产由 Caddy 反代；绑非回环地址须配 TLS，否则拒绝启动） |
 | `CHII_TTS_REF_AUDIO` | `/data/models/ref_audio.wav` | OpenAI 兼容门面 `chii` 音色的参考音频（**引擎容器内**路径） |
 | `CHII_TTS_REF_AUDIO_PREFIX` | `/data/` | `/tts` 透传的 ref_audio 路径前缀约束（防容器内任意路径探测） |
 | `CHII_TTS_REF_TEXT_FILE` | `models/ref_text.txt` | 参考文本（门面**宿主机**路径，读出后内联传给引擎） |
+| `CHII_TTS_TEXT_LANG` | （空） | 钉死合成语言（如 `ja`），优先级最高（压过客户端 `language` 扩展字段）；缺省按整请求文本判定主导语言（假名占比≥汉字半数→ja，否则 zh，无中日文字回退 auto） |
+| `CHII_TTS_SPLIT_METHOD` | `cut1` | 引擎切分方式：cut1 凑四句一切（默认）；cut5 逐标点切会在逗号处产生断点、听感断续 |
+| `CHII_TTS_FRAGMENT_INTERVAL` | `0.05` | 片段间停顿秒数（引擎默认 0.3，偏大） |
+| `CHII_TTS_ENGINE_KIND` | `gpt-sovits` | 引擎类型：`gpt-sovits`（默认）/ `cosy`（CosyVoice3；本分支门面走同一 GPT-SoVITS 契约，`cosy` 仅收窄语言白名单，流式与响度归一在引擎 shim） |
 | `CHII_TTS_SSL_CERTFILE` / `CHII_TTS_SSL_KEYFILE` | （空） | 同时设置时以 HTTPS 启动 |
 | `CHII_TTS_DEEP_PROBE_TTL` | `30` | `/healthz/deep` 探测结果缓存秒数（防高频探测烧 GPU） |
 | `CHII_TTS_DEEP_PROBE_TIMEOUT` | `20` | `/healthz/deep` 单次真实合成探测的超时秒数 |
@@ -99,9 +103,11 @@ bash tools/start_tts_api.sh 9880     # 首次运行自动在仓库根目录建 .
 > 还会把单句按逗号/顿号等再切成片段（门面切句管不到，真实流量已观测到单句触发）；
 > 对单片段文本钉 1 无影响（本就只有 1 个片段进批，推理结果一致）。同时合成开始前
 > 预读上游首块，连接失败/非 200/空流返回 502 JSON 而非 200 空流。
-> aac/opus 非流式路径不受影响。
-> 新增 `GET /healthz/deep` 深度健康检查（真实合成探测，带缓存，须 API key）；
-> 轻量存活仍用 `GET /v1/models`。
+> 默认 wav 路径收集完整 PCM 后按真实长度回填 RIFF/data（引擎流式头 data=0 只作
+> 分界，透传会让 Python wave/libsndfile 读到 0 帧）；`?stream=1` 才保留
+> 0xFFFFFFFF 占位头增量下发。aac/opus 非流式路径不受影响。
+> 新增 `GET /healthz/deep` 深度健康检查（真实合成探测 + WAV 头/帧数校验，带缓存，
+> 须 API key）；轻量存活仍用 `GET /v1/models`。
 
 > 2026-09-14 安全加固：`/tts` 透传不再原样暴露引擎全部参数面——参数白名单 +
 > 数值钳制（batch_size ≤ 20、sample_steps ≤ 64 等）+ ref_audio 前缀约束；
@@ -176,11 +182,15 @@ curl -X POST http://127.0.0.1:9880/v1/tts/speech \
 
 `GET /v1/models` 返回固定模型 `chii-tts`；`voice` 当前仅 `chii`；`response_format` 支持
 `wav`/`aac`/`opus`，默认 `wav`（`opus` 映射到引擎 `media_type=ogg`，引擎写 ogg 时未指定 subtype，
-libsndfile 默认编码为 Vorbis，故是 Ogg/Vorbis 而非 Opus）。`wav` 为流式输出（边合成边推流，首字延迟低；多句文本
-由门面按句串行合成，见第 3 节加固说明）；`aac`/`opus` 为合成完成后一次性返回。
-`wav` 流式另支持 query 开关 `?stream=1`（`POST /v1/tts/speech?stream=1`）：改走「整句缓冲 + 逐句 RMS
-响度归一」路径，句间响度更一致、音量只增不减——默认路径不做响度归一，两条路径听感响度可能不同；代价是每句
-须等整句合成完才下发（首块只含 WAV 头且其余句子皆空流时该路径返回 200 空 body 而非 502，因状态行先于 body 发出）。
+libsndfile 默认编码为 Vorbis，故是 Ogg/Vorbis 而非 Opus）。`wav` 默认整包合成后
+返回完整 WAV（GPT-SoVITS 多句文本由门面按句串行合成，见第 3 节加固说明；Cosy 默认整句合成后
+整包回填；RIFF/data 按真实 PCM 回填，Python wave/libsndfile 等严格解析器可读，上游无有效音频时 502；
+代价是首字节等待整段合成完成）；`aac`/`opus` 为合成完成后一次性返回。
+`wav` 另支持 query 开关 `?stream=1`（`POST /v1/tts/speech?stream=1`）：GPT-SoVITS 改走
+「整句缓冲 + 逐句 RMS 响度归一」增量路径，WAV 头 RIFF/data 为 0xFFFFFFFF 占位供原生流式播放器边下边播；句间响度更一致、
+音量只增不减——默认路径不做响度归一，两条路径听感响度可能不同；代价是每句
+须等整句合成完才下发（首块只含 WAV 头且其余句子皆空流时该路径返回 200 空 body 而非 502，因状态行先于 body 发出；
+`CHII_TTS_ENGINE_KIND=cosy` 时默认 wav 同样整包回填；`?stream=1` 为原生流式整句直通并保留占位头）。
 
 ```bash
 # 深度健康检查 (真实合成探测, 结果缓存 30s; 异常时 503)

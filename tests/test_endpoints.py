@@ -1,23 +1,31 @@
 """tools/server.py 端点级测试：TestClient + 内存假引擎（不触真实 :9882）。"""
 import asyncio
+import ctypes
+import ctypes.util
+import io
+import os
+import struct
+import tempfile
+import wave
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import server
-from conftest import API_KEY
+from conftest import API_KEY, make_wav
 
 AUTH = {"Authorization": "Bearer " + API_KEY}
+# 短探测/默认 WAV 路径要求真实 PCM 帧：假引擎默认返回 0.05s 非静音 PCM
+FAKE_PCM = b"\x01\x00" * 1600
 
 
 class FakeUpstream:
     """httpx 流式响应替身：_proxy_to_engine / _engine_stream_first 用到的最小面。"""
 
-    def __init__(self, status_code=200, chunks=(b"RIFF-fake-wav-data",),
-                 content_type="audio/wav"):
+    def __init__(self, status_code=200, chunks=None, content_type="audio/wav"):
         self.status_code = status_code
-        self._chunks = list(chunks)
+        self._chunks = [make_wav(FAKE_PCM)] if chunks is None else list(chunks)
         self.headers = {"content-type": content_type}
         self.closed = False
 
@@ -39,23 +47,27 @@ class FakeUpstream:
 class FakeEngineClient:
     """httpx.AsyncClient 替身：记录 build_request 参数供断言，send 返回假上游或抛异常。"""
 
-    def __init__(self, upstream=None, exc=None):
+    def __init__(self, upstream=None, exc=None, upstreams=None):
         self.requests = []
         self.upstream = upstream or FakeUpstream()
+        self.upstreams = list(upstreams or [])
         self.exc = exc
 
     def build_request(self, method, url, **kwargs):
         self.requests.append({"method": method, "url": url, "kwargs": kwargs})
         return self.requests[-1]
 
+    def _next_upstream(self):
+        return self.upstreams.pop(0) if self.upstreams else self.upstream
+
     async def send(self, req, stream=False):
         if self.exc is not None:
             raise self.exc
-        return self.upstream
+        return self._next_upstream()
 
     async def post(self, url, **kwargs):
         self.requests.append({"method": "POST", "url": url, "kwargs": kwargs})
-        return self.upstream
+        return self._next_upstream()
 
 
 @pytest.fixture
@@ -69,6 +81,67 @@ def fake_engine(monkeypatch):
     engine = FakeEngineClient()
     monkeypatch.setattr(server, "_client", engine)
     return engine
+
+
+def _wav_data_offset(body: bytes) -> int:
+    assert body[:4] == b"RIFF" and body[8:12] == b"WAVE"
+    offset = body.find(b"data", 12, 128)
+    assert offset > 0
+    return offset
+
+
+def _placeholder_wav(pcm: bytes, rate: int = 32000) -> bytes:
+    """0xFFFFFFFF 占位头 + PCM（?stream=1 路径同款头）."""
+    header = bytearray(make_wav(b"", rate=rate))
+    offset = header.find(b"data")
+    struct.pack_into("<I", header, 4, 0xFFFFFFFF)
+    struct.pack_into("<I", header, offset + 4, 0xFFFFFFFF)
+    return bytes(header) + pcm
+
+
+def _zero_channel_wav() -> bytes:
+    header = bytearray(make_wav(b""))
+    struct.pack_into("<H", header, 22, 0)  # fmt chunk 的 channels 字段
+    return bytes(header)
+
+
+class _SFInfo(ctypes.Structure):
+    _fields_ = [("frames", ctypes.c_int64), ("samplerate", ctypes.c_int),
+                ("channels", ctypes.c_int), ("format", ctypes.c_int),
+                ("sections", ctypes.c_int), ("seekable", ctypes.c_int)]
+
+
+_SNDFILE = ctypes.util.find_library("sndfile")
+
+
+def _libsndfile_read_frames(data: bytes) -> tuple[int, int]:
+    """用系统 libsndfile 读临时 WAV，返回 (头声明帧数, 实际读出帧数)."""
+    assert _SNDFILE, "libsndfile not available"
+    lib = ctypes.CDLL(_SNDFILE)
+    lib.sf_open.restype = ctypes.c_void_p
+    lib.sf_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(_SFInfo)]
+    lib.sf_readf_short.restype = ctypes.c_int64
+    lib.sf_readf_short.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_short),
+                                   ctypes.c_int64]
+    lib.sf_close.argtypes = [ctypes.c_void_p]
+    lib.sf_strerror.restype = ctypes.c_char_p
+    lib.sf_strerror.argtypes = [ctypes.c_void_p]
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        info = _SFInfo()
+        handle = lib.sf_open(path.encode(), 0x10, ctypes.byref(info))  # SFM_READ
+        assert handle, lib.sf_strerror(None).decode(errors="replace")
+        try:
+            buf = (ctypes.c_short * info.frames)()
+            read = lib.sf_readf_short(handle, buf, info.frames)
+        finally:
+            lib.sf_close(handle)
+        return info.frames, read
+    finally:
+        os.unlink(path)
 
 
 # --- 鉴权 --------------------------------------------------------------------
@@ -249,6 +322,250 @@ def test_speech_wav_streams_with_batch_size_1(client, fake_engine):
     assert payload["media_type"] == "wav"
 
 
+# --- wav 默认路径：真实 RIFF/data 长度 + 帧数（修引擎流式 data=0 头透传） --------
+
+def test_speech_wav_default_repairs_zero_data_header(client, monkeypatch):
+    # 引擎流式首块是 44 字节 data=0 头；默认路径必须整包回填真实长度，
+    # 否则 Python wave/libsndfile 只认头里的 0 帧（实测 bug）
+    pcm = b"\x11\x00" * 8000
+    upstream = FakeUpstream(chunks=(make_wav(b""), pcm[:6000], pcm[6000:]))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii", "response_format": "wav"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("audio/wav")
+    body = resp.content
+    assert resp.headers["content-length"] == str(len(body))
+    offset = _wav_data_offset(body)
+    assert struct.unpack_from("<I", body, 4)[0] == len(body) - 8
+    assert struct.unpack_from("<I", body, offset + 4)[0] == len(body) - (offset + 8)
+    with wave.open(io.BytesIO(body), "rb") as w:
+        assert w.getnframes() == len(pcm) // 2
+        assert w.readframes(w.getnframes()) == pcm
+
+
+@pytest.mark.skipif(not _SNDFILE, reason="libsndfile not installed")
+def test_speech_wav_default_readable_by_libsndfile(client, monkeypatch):
+    # 同一响应交给系统 libsndfile：头声明帧数与实际读出帧数都须非零且一致
+    pcm = b"\x22\x00" * 12000
+    upstream = FakeUpstream(chunks=(make_wav(b""), pcm))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii", "response_format": "wav"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    frames, read = _libsndfile_read_frames(resp.content)
+    assert frames == read == len(pcm) // 2
+
+
+def test_speech_wav_default_merges_sentences_and_strips_headers(client, monkeypatch):
+    # 双句合并：后续句子的引擎头（含跨块拆分）必须剥掉，只保留一份真实长度头
+    pcm1 = b"\x33\x00" * 4000
+    pcm2 = b"\x44\x00" * 5000
+    header = make_wav(b"")
+    upstreams = [
+        FakeUpstream(chunks=(header, pcm1)),
+        # 第二句头拆成两块，验证 _read_stream_head 的跨块累积
+        FakeUpstream(chunks=(header[:20], header[20:] + pcm2[:100], pcm2[100:])),
+    ]
+    engine = FakeEngineClient(upstreams=upstreams)
+    monkeypatch.setattr(server, "_client", engine)
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "こんにちは。さようなら。", "voice": "chii"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    assert [r["kwargs"]["json"]["text"] for r in engine.requests] == ["こんにちは。", "さようなら。"]
+    body = resp.content
+    offset = _wav_data_offset(body)
+    assert body[offset + 8:] == pcm1 + pcm2
+    with wave.open(io.BytesIO(body), "rb") as w:
+        assert w.getnframes() == (len(pcm1) + len(pcm2)) // 2
+
+
+def test_speech_wav_default_skips_empty_leading_sentence(client, monkeypatch):
+    # 首句引擎返回 200 头 + 空 PCM：不能把空帧当头，后续句子的音频仍须完整返回
+    pcm = b"\x55\x00" * 3000
+    upstreams = [
+        FakeUpstream(chunks=(make_wav(b""),)),
+        FakeUpstream(chunks=(make_wav(b""), pcm)),
+    ]
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstreams=upstreams))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "こんにちは。さようなら。", "voice": "chii"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    offset = _wav_data_offset(resp.content)
+    assert resp.content[offset + 8:] == pcm
+    with wave.open(io.BytesIO(resp.content), "rb") as w:
+        assert w.getnframes() == len(pcm) // 2
+
+
+def test_speech_wav_default_header_split_inside_data_chunk(client, monkeypatch):
+    # 块边界切在 data 标记与 4 字节长度字段之间：只等 data 标记会把长度字段当 PCM
+    # 拼进音频（每句多 4 字节）；_read_stream_head 须等完整 data 块头
+    pcm = b"\x11\x00" * 800
+    header = make_wav(b"")
+    upstream = FakeUpstream(chunks=(header[:40], header[40:] + pcm))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii"}, headers=AUTH)
+    assert resp.status_code == 200
+    offset = _wav_data_offset(resp.content)
+    assert resp.content[offset + 8:] == pcm
+    with wave.open(io.BytesIO(resp.content), "rb") as w:
+        assert w.getnframes() == len(pcm) // 2
+
+
+def test_speech_wav_default_closes_all_upstreams(client, monkeypatch):
+    # 多句串行合成：每句完成后都要关闭该句上游响应（不泄漏引擎连接）
+    header = make_wav(b"")
+    pcm1 = b"\x21\x00" * 1000
+    pcm2 = b"\x22\x00" * 1000
+    upstreams = [FakeUpstream(chunks=(header, pcm1)),
+                 FakeUpstream(chunks=(header, pcm2))]
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstreams=upstreams))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "こんにちは。さようなら。", "voice": "chii"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    assert [u.closed for u in upstreams] == [True, True]
+
+
+def test_speech_wav_default_all_empty_502(client, monkeypatch):
+    # 所有句子都只有 WAV 头、无 PCM：默认路径不再回 200 零帧 WAV
+    upstreams = [
+        FakeUpstream(chunks=(make_wav(b""),)),
+        FakeUpstream(chunks=(make_wav(b""),)),
+    ]
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstreams=upstreams))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "こんにちは。さようなら。", "voice": "chii"},
+                       headers=AUTH)
+    assert resp.status_code == 502
+    assert resp.json() == {"message": "tts engine error"}
+    assert not resp.content.startswith(b"RIFF")
+
+
+def test_speech_wav_default_midstream_failure_502(client, monkeypatch):
+    # 默认路径整包收集后才发响应：收流中途上游断开仍可回 502（而非 500 或截断 200）
+    upstream = FakeUpstream(chunks=(make_wav(b""),))
+
+    async def failing_stream():
+        yield b"\x77\x00" * 100
+        raise httpx.ReadError("boom")
+
+    upstream.aiter_raw = failing_stream
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii"},
+                       headers=AUTH)
+    assert resp.status_code == 502
+    assert resp.json() == {"message": "tts engine error"}
+    # 上游异常已被 _append_pcm 转 502；在途信号量须随端点返回释放
+    assert upstream.closed
+    assert server._inflight_sem._value == server.MAX_INFLIGHT
+
+
+def test_speech_wav_stream1_midstream_failure_releases_inflight(client, monkeypatch):
+    # ?stream=1 已开始推流后上游断开：客户端收到中断（无法追改状态码），
+    # 但上游连接与在途信号量都须释放
+    upstream = FakeUpstream(chunks=(make_wav(b""),))
+
+    async def failing_stream():
+        yield b"\x77\x00" * 100
+        raise httpx.ReadError("boom")
+
+    upstream.aiter_raw = failing_stream
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    with pytest.raises(httpx.ReadError):
+        client.post("/v1/tts/speech?stream=1",
+                    json={"input": "テストです", "voice": "chii"}, headers=AUTH)
+    assert upstream.closed
+    assert server._inflight_sem._value == server.MAX_INFLIGHT
+
+
+def test_speech_wav_stream1_keeps_placeholder_header(client, monkeypatch):
+    # ?stream=1 是增量播放契约：保留 0xFFFFFFFF 占位头（客户端只定位 data 块），
+    # wave 仍可从实际字节读出全部 PCM
+    pcm = b"\x30\x75\xd0\x8a" * 4000  # 30000 / -30000 交替，_gain_pcm 不再增益
+    upstream = FakeUpstream(chunks=(make_wav(b""), pcm[:2000], pcm[2000:]))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech?stream=1",
+                       json={"input": "テストです", "voice": "chii", "response_format": "wav"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    body = resp.content
+    assert "content-length" not in resp.headers  # 增量流式: chunked, 不预声明整包长度
+    offset = _wav_data_offset(body)
+    assert struct.unpack_from("<I", body, 4)[0] == 0xFFFFFFFF
+    assert struct.unpack_from("<I", body, offset + 4)[0] == 0xFFFFFFFF
+    with wave.open(io.BytesIO(body), "rb") as w:
+        assert w.readframes(w.getnframes()) == pcm
+
+
+def test_speech_wav_cosy_default_writes_real_length(client, monkeypatch):
+    # Cosy 默认路径同样整包回填：引擎 0xFFFFFFFF 流式头只作分界，响应头写真实长度
+    monkeypatch.setattr(server, "ENGINE_KIND", "cosy")
+    pcm = b"\x66\x00" * 1000
+    upstream = FakeUpstream(chunks=(_placeholder_wav(b""), pcm))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii", "response_format": "wav"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    offset = _wav_data_offset(resp.content)
+    assert struct.unpack_from("<I", resp.content, 4)[0] == len(resp.content) - 8
+    assert struct.unpack_from("<I", resp.content, offset + 4)[0] == \
+        len(resp.content) - (offset + 8)
+    assert resp.content[offset + 8:] == pcm
+    with wave.open(io.BytesIO(resp.content), "rb") as w:
+        assert w.getnframes() == len(pcm) // 2
+
+
+def test_speech_wav_cosy_stream1_uses_normalized_path(client, monkeypatch):
+    # 本分支门面不单独分流 cosy：?stream=1 仍走逐句缓冲 + RMS 归一，
+    # 只换发 0xFFFFFFFF 占位头，不是引擎字节原样透传
+    monkeypatch.setattr(server, "ENGINE_KIND", "cosy")
+    pcm = b"\x30\x75\xd0\x8a" * 1000  # 30000 / -30000 交替，_gain_pcm 不再增益
+    upstream = FakeUpstream(chunks=(_placeholder_wav(b""), pcm))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech?stream=1",
+                       json={"input": "テストです", "voice": "chii", "response_format": "wav"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    offset = _wav_data_offset(resp.content)
+    assert struct.unpack_from("<I", resp.content, 4)[0] == 0xFFFFFFFF
+    assert struct.unpack_from("<I", resp.content, offset + 4)[0] == 0xFFFFFFFF
+    with wave.open(io.BytesIO(resp.content), "rb") as w:
+        assert w.readframes(w.getnframes()) == pcm
+
+
+def test_speech_aac_bytes_proxied_unchanged(client, monkeypatch):
+    # AAC 仍走非流式一次性代理，字节不被 WAV 逻辑改写
+    aac = b"\xff\xf1\x50\x80fake-aac-frames"
+    upstream = FakeUpstream(chunks=(aac,), content_type="audio/aac")
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+
+    resp = client.post("/v1/tts/speech",
+                       json={"input": "テストです", "voice": "chii", "response_format": "aac"},
+                       headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.content == aac
+
+
 def test_speech_aac_uses_default_batch_size(client, fake_engine):
     resp = client.post("/v1/tts/speech",
                        json={"input": "テストです", "voice": "chii", "response_format": "aac"},
@@ -394,3 +711,28 @@ def test_healthz_deep_has_ref_ready_field(client, fake_engine, monkeypatch):
     resp = client.get("/healthz/deep", headers=AUTH)
     assert resp.status_code == 200
     assert resp.json()["ref_ready"] is False
+
+
+# --- /healthz/deep 校验 WAV 帧/头（不只看响应非空） ------------------------------
+
+def test_healthz_deep_accepts_wav_with_real_frames(client, fake_engine):
+    resp = client.get("/healthz/deep", headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert resp.json()["engine"] == "ok"
+
+
+@pytest.mark.parametrize("body,reason", [
+    (make_wav(b""), "0 frames"),                                  # 44 字节 data=0 头
+    (_placeholder_wav(FAKE_PCM), "shorter than header"),          # 0xFFFFFFFF 占位头
+    (make_wav(FAKE_PCM)[:44], "shorter than header"),             # 头声明长度但 PCM 截断
+    (_zero_channel_wav(), "invalid wav"),                         # 非法 channels=0
+    (b"definitely-not-a-wav", "invalid wav"),                     # 非法头
+])
+def test_healthz_deep_rejects_bad_wav(client, monkeypatch, body, reason):
+    # 回归: 此前只判 resp.content 非空，200 零帧/坏头会被当作健康
+    upstream = FakeUpstream(chunks=(body,))
+    monkeypatch.setattr(server, "_client", FakeEngineClient(upstream=upstream))
+    resp = client.get("/healthz/deep", headers=AUTH)
+    assert resp.status_code == 503
+    assert reason in resp.json()["engine"]

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import server
+from conftest import make_wav
 
 
 def _req(headers=None):
@@ -289,6 +290,63 @@ def test_acquire_inflight_queue_timeout_429(monkeypatch):
         server._inflight_sem = None
 
 
+def test_speech_cancel_during_default_collect_releases_inflight():
+    """默认 wav 整包收集在端点内完成：任务取消（CancelledError 属 BaseException）
+    也必须释放信号量，否则在途名额永久少一个。"""
+    body = json.dumps({"input": "テストです", "voice": "chii"}).encode()
+
+    class _FakeRequest:
+        def __init__(self):
+            self.headers = {"content-length": str(len(body))}
+            self.query_params = {}
+
+        async def stream(self):
+            yield body
+
+    class _BlockingUpstream:
+        status_code = 200
+        headers = {"content-type": "audio/wav"}
+
+        def __init__(self):
+            self.closed = False
+
+        async def aiter_raw(self):
+            yield make_wav(b"")
+            await asyncio.Event().wait()  # 取消点：模拟长合成未收完
+
+        async def aclose(self):
+            self.closed = True
+
+    class _FakeClient:
+        def __init__(self, upstream):
+            self.upstream = upstream
+
+        def build_request(self, method, url, **kwargs):
+            return None
+
+        async def send(self, req, stream=False):
+            return self.upstream
+
+    async def run():
+        upstream = _BlockingUpstream()
+        old_client = server._client
+        server._client = _FakeClient(upstream)
+        server._inflight_sem = asyncio.Semaphore(server.MAX_INFLIGHT)
+        try:
+            task = asyncio.create_task(server.openai_audio_speech(_FakeRequest()))
+            await asyncio.sleep(0.05)  # 让端点拿到信号量并进入收流
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            server._client = old_client
+        return upstream.closed, server._inflight_sem._value
+
+    closed, available = asyncio.run(run())
+    assert closed
+    assert available == server.MAX_INFLIGHT
+
+
 # --- BIND 非回环守卫（对齐 ASR：未配 TLS 拒绝启动，而非仅告警） --------------------
 
 def test_bind_non_loopback_without_tls_refuses_startup():
@@ -482,6 +540,26 @@ def test_ref_audio_local_symlink_escape_rejected(monkeypatch, tmp_path):
     real = prefix / "real.wav"
     real.write_bytes(b"x")
     assert server._ref_audio_path_allowed(str(real))
+
+
+# --- _read_stream_head（WAV 头跨块累积） --------------------------------------------
+
+def test_read_stream_head_waits_for_complete_data_chunk():
+    # 块边界切在 data 标记与长度字段之间: 必须等到 8 字节 data 块头完整,
+    # 否则余下长度字段会被调用方当 PCM 拼进音频
+    header = make_wav(b"")
+    pcm = b"\x11\x00" * 8
+
+    async def rest():
+        yield header[40:] + pcm
+
+    async def run():
+        head = await server._read_stream_head(header[:40], rest())
+        return head
+
+    head = asyncio.run(run())
+    assert head[:44] == header
+    assert server._strip_wav_header(head) == pcm
 
 
 # --- _gain_pcm 快路径/回退路径一致性（audioop 饱和削波/取整边界） ---------------------

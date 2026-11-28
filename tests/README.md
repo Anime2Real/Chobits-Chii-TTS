@@ -24,7 +24,12 @@
   配置 key 时无 key / 错 key / query api_key 访问受保护端点均 401，未配置 key 时匿名放行；
   限流 429，`/tts` 与 `/v1/tts/speech` 转发给引擎的参数断言
   （流式 batch_size==1、非流式注入默认 5）、请求体超限 413（含 chunked 累计兜底,
-  错误体含稳定 code `payload_too_large`, 超限不触引擎）、ref_audio `..` 穿越 400。
+  错误体含稳定 code `payload_too_large`, 超限不触引擎）、ref_audio `..` 穿越 400；
+  wav 默认路径的真实 RIFF/data 长度与 PCM 帧数（Python wave；有系统 libsndfile 时
+  用 ctypes 复核）、Content-Length、跨块 WAV 头（含 data 长度字段被切开）、多句合并/
+  空句跳过/全空 502、上游失败 502 与取消/推流中断时上游关闭 + 在途信号量释放、
+  `?stream=1` 占位头、Cosy 默认回填/`?stream=1` 归一占位头、AAC 字节透传、
+  `/healthz/deep` 对零帧/占位头/截断/非法头的 503。
 - `test_train_chii.py`：训练预处理步骤完整性标记——合成临时目录 + FakeRunner
   （不跑真实 GPT-SoVITS 脚本）：完整跑完幂等跳过、半成品（有产物无标记）重跑、
   标记损坏重跑、输入变更失效、产物被删重跑、`--force` 全量重跑并恢复幂等。

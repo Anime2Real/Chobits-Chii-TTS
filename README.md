@@ -173,8 +173,8 @@ python training/prepare_cosyvoice_data.py /tmp/chii-voice-hf/wavs
 ## 🌐 部署为 HTTP 服务
 
 部署架构与 `gpt-sovits` 分支完全一致：**引擎 Docker 容器（绑回环）+ 宿主机门面
-`tools/server.py`（唯一对外入口：可选鉴权（默认开放）+ 限流 + OpenAI 兼容门面）**。门面零改动，
-仅引擎镜像换成 `docker/cosyvoice/`：
+`tools/server.py`（唯一对外入口：可选鉴权（默认开放）+ 限流 + OpenAI 兼容门面）**。门面通用逻辑（WAV 整包回填、
+资源释放、深检）与 `gpt-sovits` 分支同步，本分支专属逻辑在 cosy 引擎 shim；引擎镜像用 `docker/cosyvoice/`：
 
 ```bash
 # 1. 构建引擎镜像 (国内可加镜像 build-arg, 见 docker/cosyvoice/Dockerfile 头部注释)
@@ -196,6 +196,8 @@ bash tools/start_tts_api.sh 9880
 
 OpenAI 兼容调用、健康检查、环境变量、systemd/Caddy 生产部署等均与 `gpt-sovits` 分支相同，
 见 [docs/deployment.md](docs/deployment.md)；引擎侧契约细节见 [docs/cosyvoice-feasibility.md](docs/cosyvoice-feasibility.md) §10。
+门面 wav 默认整包回填真实 RIFF/data 长度（Python wave/libsndfile 等严格解析器可读），
+`?stream=1` 为逐句缓冲 + RMS 归一的增量路径（0xFFFFFFFF 占位头）；默认路径上游无有效音频时返回 502。
 
 ## 📄 许可协议
 
