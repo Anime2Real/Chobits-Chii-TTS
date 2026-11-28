@@ -529,7 +529,7 @@ def _finalize_wav_pcm(fmt, pcm: bytearray):
 async def _collect_merged_wav_pcm(first_state, sentences: list[str], payload: dict):
     """默认 wav 路径: 逐句串行合成并收集 PCM, 返回 (rate, channels, pcm).
 
-    首句流已预读; 每句剥掉引擎 WAV 头 (引擎流式头 data=0, 只作分界标记),
+    首句流已预读; 每句剥掉引擎 WAV 头 (引擎流式头 data 长度占位, 只作分界标记),
     某句被引擎切成空时跳过该句. 整包无 PCM 时抛 _EngineEmptyStream, 由端点
     回 502 而不是 200 零帧 WAV. 收集完成后由调用方按真实长度写 WAV 头."""
     fmt, pcm = await _collect_stream_pcm(first_state)
@@ -795,7 +795,7 @@ async def openai_audio_speech(request: Request):
             merged = _merged_wav_stream_normalized(first_state, sentences, payload)
             return _hold_through_response(StreamingResponse(
                 merged, status_code=200, headers=headers), hold)
-        # 默认路径整包收集后按真实长度写 WAV 头: 引擎流式头 data=0 只作分界,
+        # 默认路径整包收集后按真实长度写 WAV 头: 引擎流式头长度占位只作分界,
         # 原样透传会让 Python wave/libsndfile 读到 0 帧; 收齐全部 PCM 才能回填长度
         try:
             rate, channels, pcm = await _collect_merged_wav_pcm(

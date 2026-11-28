@@ -103,8 +103,8 @@ bash tools/start_tts_api.sh 9880     # 首次运行自动在仓库根目录建 .
 > 还会把单句按逗号/顿号等再切成片段（门面切句管不到，真实流量已观测到单句触发）；
 > 对单片段文本钉 1 无影响（本就只有 1 个片段进批，推理结果一致）。同时合成开始前
 > 预读上游首块，连接失败/非 200/空流返回 502 JSON 而非 200 空流。
-> 默认 wav 路径收集完整 PCM 后按真实长度回填 RIFF/data（引擎流式头 data=0 只作
-> 分界，透传会让 Python wave/libsndfile 读到 0 帧）；`?stream=1` 才保留
+> 默认 wav 路径收集完整 PCM 后按真实长度回填 RIFF/data（引擎流式头 data=0 /
+> 0xFFFFFFFF 占位只作分界，透传会让 Python wave/libsndfile 读到 0 帧）；`?stream=1` 才保留
 > 0xFFFFFFFF 占位头增量下发。aac/opus 非流式路径不受影响。
 > 新增 `GET /healthz/deep` 深度健康检查（真实合成探测 + WAV 头/帧数校验，带缓存，
 > 须 API key）；轻量存活仍用 `GET /v1/models`。
@@ -183,14 +183,15 @@ curl -X POST http://127.0.0.1:9880/v1/tts/speech \
 `GET /v1/models` 返回固定模型 `chii-tts`；`voice` 当前仅 `chii`；`response_format` 支持
 `wav`/`aac`/`opus`，默认 `wav`（`opus` 映射到引擎 `media_type=ogg`，引擎写 ogg 时未指定 subtype，
 libsndfile 默认编码为 Vorbis，故是 Ogg/Vorbis 而非 Opus）。`wav` 默认整包合成后
-返回完整 WAV（GPT-SoVITS 多句文本由门面按句串行合成，见第 3 节加固说明；Cosy 默认整句合成后
+返回完整 WAV（多句文本由门面按句串行合成，见第 3 节加固说明；cosy 同样按句串行后
 整包回填；RIFF/data 按真实 PCM 回填，Python wave/libsndfile 等严格解析器可读，上游无有效音频时 502；
 代价是首字节等待整段合成完成）；`aac`/`opus` 为合成完成后一次性返回。
-`wav` 另支持 query 开关 `?stream=1`（`POST /v1/tts/speech?stream=1`）：GPT-SoVITS 改走
+`wav` 另支持 query 开关 `?stream=1`（`POST /v1/tts/speech?stream=1`）：改走
 「整句缓冲 + 逐句 RMS 响度归一」增量路径，WAV 头 RIFF/data 为 0xFFFFFFFF 占位供原生流式播放器边下边播；句间响度更一致、
 音量只增不减——默认路径不做响度归一，两条路径听感响度可能不同；代价是每句
 须等整句合成完才下发（首块只含 WAV 头且其余句子皆空流时该路径返回 200 空 body 而非 502，因状态行先于 body 发出；
-`CHII_TTS_ENGINE_KIND=cosy` 时默认 wav 同样整包回填；`?stream=1` 为原生流式整句直通并保留占位头）。
+`CHII_TTS_ENGINE_KIND=cosy` 时默认 wav 同样整包回填；`?stream=1` 仍走逐句缓冲 + 归一
+（cosy 专属流式与响度归一在引擎 shim），保留 0xFFFFFFFF 占位头）。
 
 ```bash
 # 深度健康检查 (真实合成探测, 结果缓存 30s; 异常时 503)
