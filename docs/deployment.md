@@ -1,8 +1,8 @@
 # Chobits-Chii-TTS 部署实录
 
 > 与家族其他服务一致的约定：推理引擎跑在 Docker 里（裸 api_v2，无鉴权，只绑 127.0.0.1），
-> 宿主机 Python 门面负责鉴权（`Authorization: Bearer`）、每 IP 限流与 OpenAI 兼容门面，
-> 密钥经 `/etc/chobits-chii-tts.env` 注入，systemd 守护。
+> 宿主机 Python 门面负责可选鉴权（默认开放）、每 IP 限流与 OpenAI 兼容门面，
+> 启用鉴权时密钥经 `/etc/chobits-chii-tts.env` 注入，systemd 守护。
 
 ## 实测环境
 
@@ -62,13 +62,13 @@ docker run -d --name chobits-chii-tts-engine \
 docker logs -f chobits-chii-tts-engine   # 等 "Uvicorn running on" 字样
 ```
 
-- 引擎只发布到 `127.0.0.1:9882`（容器内固定 9880），对外统一由门面负责（鉴权/TLS 都在门面层）。
+- 引擎只发布到 `127.0.0.1:9882`（容器内固定 9880），对外统一由门面负责（可选鉴权/TLS 都在门面层）。
 - 无 GPU 的机器加 `-e DEVICE=cpu -e IS_HALF=false`（慢，仅供测试）。
 
 ## 3. 启动门面（宿主机）
 
 ```bash
-export CHII_TTS_API_KEY=<随机密钥>   # 必填, 未设置拒绝启动
+# 默认免鉴权；需要收紧时再 export CHII_TTS_API_KEY=<随机密钥>
 bash tools/start_tts_api.sh 9880     # 首次运行自动在仓库根目录建 .venv 装依赖
 ```
 
@@ -76,7 +76,7 @@ bash tools/start_tts_api.sh 9880     # 首次运行自动在仓库根目录建 .
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `CHII_TTS_API_KEY` | （必填） | API 密钥 |
+| `CHII_TTS_API_KEY` | 空（不鉴权） | 可选 API 密钥；设置后客户端须带 `Authorization: Bearer` |
 | `CHII_TTS_ENGINE_URL` | `http://127.0.0.1:9882` | 引擎地址 |
 | `CHII_TTS_RATE_LIMIT` | `60` | `/tts` 与 `/v1/tts/speech` 每 IP 每分钟限流，0 关闭 |
 | `CHII_TTS_MAX_BODY_BYTES` | `26214400` (25MB) | `/tts` POST 与 `/v1/tts/speech` 请求体大小上限，超限 413（Content-Length 预检 + 无长度时按流累计兜底）；uvicorn/Caddy 无默认 cap |
@@ -136,7 +136,7 @@ unit 要点：`Restart=always` + `RestartSec=3`（崩溃/启动失败快速拉�
 
 ```bash
 # /etc/chobits-chii-tts.env (chmod 600), 内容:
-#   CHII_TTS_API_KEY=<随机密钥>
+#   CHII_TTS_API_KEY=<可选; 留空不鉴权>
 #   CHII_TTS_SSL_CERTFILE=/etc/chobits-chii-tts.crt   (可选, 见下方 TLS)
 #   CHII_TTS_SSL_KEYFILE=/etc/chobits-chii-tts.key    (可选, 与上一条同时设置)
 sudo systemctl daemon-reload && sudo systemctl enable --now chobits-chii-tts
@@ -168,10 +168,10 @@ curl -G http://127.0.0.1:9882/tts \
 # 门面 OpenAI 兼容（Caddy 架构下客户端 baseUrl 填 https://<服务器IP>/chobits/v1，
 # 由 LLM 门面转发本机门面；直调门面验证用本机回环 http://127.0.0.1:9880/v1）
 curl -X POST http://127.0.0.1:9880/v1/tts/speech \
-  -H "Authorization: Bearer <API_KEY>" \
   -H 'Content-Type: application/json' \
   -d '{"model": "chii-tts", "input": "ちぃ、秀樹のこと、大好き。", "voice": "chii"}' \
   -o out.wav
+# 门面配置了 CHII_TTS_API_KEY 时再补 -H "Authorization: Bearer <API_KEY>"
 ```
 
 `GET /v1/models` 返回固定模型 `chii-tts`；`voice` 当前仅 `chii`；`response_format` 支持
@@ -186,7 +186,7 @@ libsndfile 默认编码为 Vorbis，故是 Ogg/Vorbis 而非 Opus）。`wav` 为
 # 深度健康检查 (真实合成探测, 结果缓存 30s; 异常时 503)
 # 响应体含 ref_ready: 参考文本缺失/为空时为 false —— 引擎健康仍 200,
 # 但 OpenAI 兼容门面在跑零样本提示, 合成质量降质 (启动日志有 WARN)
-curl -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:9880/healthz/deep
+curl http://127.0.0.1:9880/healthz/deep
 ```
 
 注意：Caddy 架构（2026-09-12 起）下门面绑回环、公网只放行 TCP 443，安全组

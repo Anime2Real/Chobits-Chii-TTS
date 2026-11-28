@@ -173,7 +173,7 @@ python training/prepare_cosyvoice_data.py /tmp/chii-voice-hf/wavs
 ## 🌐 部署为 HTTP 服务
 
 部署架构与 `gpt-sovits` 分支完全一致：**引擎 Docker 容器（绑回环）+ 宿主机门面
-`tools/server.py`（唯一对外入口：API Key 鉴权 + 限流 + OpenAI 兼容门面）**。门面零改动，
+`tools/server.py`（唯一对外入口：可选鉴权（默认开放）+ 限流 + OpenAI 兼容门面）**。门面零改动，
 仅引擎镜像换成 `docker/cosyvoice/`：
 
 ```bash
@@ -190,7 +190,7 @@ docker run -d --name chobits-chii-cosyvoice-engine \
   chobits-chii-cosyvoice-engine
 
 # 3. 启动门面 (与 gpt-sovits 分支完全相同, 引擎地址默认值即 9882)
-export CHII_TTS_API_KEY=<随机密钥>
+# 默认免鉴权；需要收紧时再 export CHII_TTS_API_KEY=<随机密钥>
 bash tools/start_tts_api.sh 9880
 ```
 

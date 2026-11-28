@@ -1,7 +1,7 @@
 #!/bin/bash
-# 启动小叽 TTS 门面 (tools/server.py: 鉴权 + 限流 + OpenAI 兼容门面, 反向代理容器内引擎)
+# 启动小叽 TTS 门面 (tools/server.py: 可选鉴权 + 限流 + OpenAI 兼容门面, 反向代理容器内引擎)
 # 用法: bash tools/start_tts_api.sh [端口, 默认 9880]
-# 需要环境变量 CHII_TTS_API_KEY (systemd 从 /etc/chobits-chii-tts.env 读取);
+# 可选环境变量 CHII_TTS_API_KEY (systemd 从 /etc/chobits-chii-tts.env 读取; 留空则不鉴权);
 # 推理引擎在 Docker 容器里 (见 docs/deployment.md), 本脚本只起门面;
 # 首次运行自动在仓库根目录建 .venv 并安装共享库 + requirements.txt;
 # 之后每次启动先验证关键 import (fastapi/httpx/uvicorn/chii_facade_common),

@@ -20,9 +20,9 @@
   `_ref_audio_path_allowed`（`..` 穿越各变体拒绝 / 归一化后放行 / 本地目录非文件拒绝 /
   符号链接逃逸拒绝——无权限建链的环境自动 skip）、参考文本缺失启动 WARN 子进程断言。
 - `test_endpoints.py`：TestClient 端点级——`/healthz` 免鉴权（无 key / 错 key 均 200，
-  不触引擎）、`/healthz/deep` 无 key 401 且响应体含 `ref_ready`（状态码不随其变化）、
-  无 key / 错 key / query api_key 访问受保护端点均 401，限流 429，
-  `/tts` 与 `/v1/tts/speech` 转发给引擎的参数断言
+  不触引擎）、`/healthz/deep` 配置 key 时无 key 401 且响应体含 `ref_ready`（状态码不随其变化）、
+  配置 key 时无 key / 错 key / query api_key 访问受保护端点均 401，未配置 key 时匿名放行；
+  限流 429，`/tts` 与 `/v1/tts/speech` 转发给引擎的参数断言
   （流式 batch_size==1、非流式注入默认 5）、请求体超限 413（含 chunked 累计兜底,
   错误体含稳定 code `payload_too_large`, 超限不触引擎）、ref_audio `..` 穿越 400。
 - `test_train_chii.py`：训练预处理步骤完整性标记——合成临时目录 + FakeRunner
@@ -35,4 +35,4 @@
   干净行不触发对照查找）；用例参数化自 `tests/fixtures/*.csv`。
 
 注：`GET /healthz` 为免鉴权浅探活（与 ASR 门面对齐，无 key / 错 key 均 200，不暴露引擎指纹）；
-深度检查 `/healthz/deep` 与其余端点一样须带 key（测试按此现状断言）。
+深度检查 `/healthz/deep` 与其余端点同一鉴权语义：配置 key 时须带，未配置时匿名可调。

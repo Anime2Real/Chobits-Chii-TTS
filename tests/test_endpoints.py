@@ -111,9 +111,29 @@ def test_healthz_is_open(client, fake_engine):
 
 
 def test_healthz_deep_requires_key(client, fake_engine):
-    # 深探测是真实合成（有 GPU 成本），与其余端点一样须带 key
+    # 深探测是真实合成（有 GPU 成本），配置 key 后与其余端点一样须带
     assert client.get("/healthz/deep").status_code == 401
+    assert client.get("/healthz/deep", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/healthz/deep", headers=AUTH).status_code in (200, 503)
+
+
+def test_no_auth_mode_allows_models_and_speech(client, fake_engine, monkeypatch):
+    # 未配置 CHII_TTS_API_KEY 时不鉴权：无需 Authorization 即可调用
+    monkeypatch.setattr(server, "_auth", None)
+    assert client.get("/v1/models").status_code == 200
+    resp = client.get("/tts", params={"text": "こんにちは"})
+    assert resp.status_code == 200
+    assert len(fake_engine.requests) == 1
+
+
+def test_no_auth_mode_allows_deep_healthz(client, fake_engine, monkeypatch):
+    # 深探测无 key 时同样放行：状态码只反映引擎健康，不因免鉴权变成 401
+    monkeypatch.setattr(server, "_auth", None)
+    resp = client.get("/healthz/deep")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert "ref_ready" in resp.json()
+    assert len(fake_engine.requests) == 1
 
 
 # --- 限流 --------------------------------------------------------------------
